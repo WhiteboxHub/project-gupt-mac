@@ -17,7 +17,8 @@ concurrency:
 jobs:
   test-and-build:
     name: Rust, frontend, and Tauri build
-    runs-on: macos-14
+    runs-on: macos-15
+    timeout-minutes: 60
     steps:
       - name: Checkout macOS repository
         uses: actions/checkout@v4
