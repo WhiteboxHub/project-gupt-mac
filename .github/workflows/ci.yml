@@ -49,6 +49,9 @@ jobs:
       - name: Test Rust core
         run: cargo test --workspace
 
+      - name: Test Tauri command modules
+        run: cargo test --manifest-path apps/gupt-desktop/src-tauri/Cargo.toml
+
       - name: Run desktop protocol and lifecycle tests
         run: npm --prefix test test
 
