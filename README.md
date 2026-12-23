@@ -232,3 +232,37 @@ Recommended implementation sequence:
 5. Validate Windows/Mac interoperability in both directions.
 6. Add robust TURN fallback and measured low-latency video paths.
 7. Only then consider replacing the current Windows native backend with the Rust implementation.
+
+
+## 11. Development update — 23 December 2026
+
+This section records the Mac repository changes committed to `mahi_dev_gupt` during the current integration work.
+
+### Shared Common checkout and configurable signaling endpoint
+
+Commit: `0dcbabf` — `fix: align desktop clients with deployable signaling config`
+
+- Both CI and release workflows now check out `WhiteboxHub/project-gupt-common` at `mahi_dev_gupt` alongside the Mac repository.
+- The workflow creates a sibling-path symbolic link to that checkout because the desktop frontend imports the shared JavaScript protocol codec through the sibling Common repository path. This makes the CI/release workspace match the expected multi-repository local layout.
+- The workflows use Node.js 20 with npm caching and the desktop package lockfile. Dependency installation now uses `npm ci` for reproducible lockfile-based installs instead of a general `npm install`.
+- Both frontend and Tauri build steps receive the optional GitHub repository variable `GUPT_SIGNALING_URL` as `VITE_GUPT_SIGNALING_URL`.
+- In `apps/gupt-desktop/src/main.js`, the hard-coded signaling host was replaced by a URL read from `import.meta.env.VITE_GUPT_SIGNALING_URL`, with the existing Cloud Run URL retained as the default. The HTTP origin and WebSocket `/relay-v2` URL are derived from the configured URL; HTTPS maps to WSS and HTTP maps to WS.
+
+### macOS CI and release runner update
+
+Commit: `86c336a` — `fix: migrate macOS workflows to supported runner`
+
+- Changed the runner for both the CI/build workflow and the release workflow from `macos-14` to `macos-15`.
+- Added a 60-minute job timeout to each workflow to provide a bounded execution window for Rust, frontend and Tauri packaging steps.
+- This addresses the workflow's obsolete runner selection. It does not prove that the Tauri build, DMG packaging, signing or notarization has succeeded. The new workflow run must complete successfully to verify the build.
+
+### Integration and packaging implications
+
+- The Mac app now obtains its signaling endpoint from build-time configuration, while the Common repository remains the source of the shared JavaScript protocol codec and relay contract.
+- Set the GitHub repository variable `GUPT_SIGNALING_URL` to the intended base signaling URL for CI/release builds. If it is absent, the frontend falls back to the currently configured Cloud Run URL.
+- The app uses authenticated `/relay-v2`; the target server must return the matching registration fields and support the relay-v2 authentication handshake. The current deployed older service is not yet confirmed compatible.
+- The macOS native screen-capture backend remains incomplete/scaffolded. A successful frontend or Tauri build does not establish full native host functionality. Screen Recording and Accessibility permission flows, real-device capture/input, cross-platform sessions and signed/notarized DMG packaging still require validation.
+
+### Validation status
+
+Previously recorded local validation passed for the Mac Node.js tests and Vite production frontend build. Rust/Tauri packaging could not be validated on the local Windows development machine. The GitHub Actions run on `macos-15` must finish before reporting a successful native build or DMG artifact.
