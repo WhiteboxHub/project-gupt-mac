@@ -19,12 +19,25 @@ jobs:
     name: Rust, frontend, and Tauri build
     runs-on: macos-14
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout macOS repository
+        uses: actions/checkout@v4
+
+      - name: Checkout Common protocol contracts
+        uses: actions/checkout@v4
+        with:
+          repository: WhiteboxHub/project-gupt-common
+          ref: mahi_dev_gupt
+          path: project-gupt-common
+
+      - name: Expose Common at the sibling path used by the frontend
+        run: ln -sfn "$GITHUB_WORKSPACE/project-gupt-common" "$GITHUB_WORKSPACE/../project-gupt-common"
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "20"
+          cache: npm
+          cache-dependency-path: apps/gupt-desktop/package-lock.json
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -39,12 +52,16 @@ jobs:
         run: npm --prefix test test
 
       - name: Install desktop frontend dependencies
-        run: npm --prefix apps/gupt-desktop install --no-audit --no-fund
+        run: npm ci --prefix apps/gupt-desktop --no-audit --no-fund
 
       - name: Build frontend
+        env:
+          VITE_GUPT_SIGNALING_URL: ${{ vars.GUPT_SIGNALING_URL }}
         run: npm --prefix apps/gupt-desktop run build
 
       - name: Build Tauri application
+        env:
+          VITE_GUPT_SIGNALING_URL: ${{ vars.GUPT_SIGNALING_URL }}
         run: npm --prefix apps/gupt-desktop run tauri:build
 
       - name: Upload macOS bundle
