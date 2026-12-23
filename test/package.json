@@ -2,6 +2,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node test_common_codec_integration.js && node test_macos_host_lifecycle.js && node test_macos_relay_lifecycle_f2.js && node test_webrtc_control_channel.js && node test_webrtc_signaling_state.js && node test_cross_platform_webrtc.js"
+    "test": "node test_app_modules.js && node test_common_codec_integration.js && node test_macos_host_lifecycle.js && node test_macos_relay_lifecycle_f2.js && node test_webrtc_control_channel.js && node test_webrtc_signaling_state.js && node test_cross_platform_webrtc.js"
   }
 }

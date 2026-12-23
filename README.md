@@ -274,3 +274,34 @@ The Rust `gupt-core` boundary is a useful platform-neutral foundation, but the f
 The default Node test command now includes the Common codec integration test as well as the existing host lifecycle, relay lifecycle, WebRTC control, signaling-state and cross-platform tests. Rust core tests were expanded to cover invalid session IDs, capture startup failure, operations outside hosting, input forwarding while hosting and stop-state cleanup. Rust tests run in macOS CI; local Rust/Tauri execution was unavailable in the Windows development environment during this review.
 
 See [Architecture quality review and test strategy](https://github.com/WhiteboxHub/project-gupt-common/blob/mahi_dev_gupt/docs/architecture-quality-review.md) for the cross-repository assessment and remaining hardware, security and packaging gaps.
+
+
+## 9. Internal module boundaries
+
+The desktop entry points have been reduced into clearer composition layers.
+
+### JavaScript frontend modules
+
+| Module | Responsibility |
+|---|---|
+| `main.js` | DOM composition, UI events and top-level session wiring |
+| `webrtc.js` | PeerConnection lifecycle, SDP/ICE signaling and data-channel handling |
+| `clipboard.js` | Clipboard read/write fallback, deduplication and synchronization |
+| `diagnostics.js` | Bounded diagnostic queue and batched log flushing |
+| `nativeBridge.js` | Optional Tauri invoke boundary for native commands |
+| `utils.js` | Small pure formatting and browser utility functions |
+| `protocol.js` | Compatibility entry point to Common's JavaScript codec |
+
+The modules use explicit dependencies for mutable session state and platform calls. The WebRTC controller receives a state object and callbacks rather than importing DOM globals or owning the whole application. The remaining `main.js` is still substantial because relay lifecycle, session UI, frame rendering/streaming and input event routing are coupled to the current DOM. These should be extracted in later test-backed steps rather than moved into generic abstractions.
+
+### Rust/Tauri command modules
+
+| Module | Responsibility |
+|---|---|
+| `src-tauri/src/main.rs` | Tauri application composition and command registration |
+| `src-tauri/src/input.rs` | Native mouse/keyboard injection and virtual-key mapping |
+| `src-tauri/src/clipboard.rs` | macOS clipboard read/write commands |
+| `src-tauri/src/diagnostics.rs` | Diagnostic logs, error reports and report-file helpers |
+| `crates/gupt-core` | Platform-neutral protocol, session engine and backend contracts |
+
+The command modules are kept separate from the platform-neutral core. ScreenCaptureKit capture and permission handling remain unfinished and are not made complete by this refactor.

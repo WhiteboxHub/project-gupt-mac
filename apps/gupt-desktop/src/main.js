@@ -1,4 +1,9 @@
 import "./styles.css";
+import { createDiagnostics } from "./diagnostics.js";
+import { createClipboardSync } from "./clipboard.js";
+import { appendDiagnosticLogs, hasNativeBridge, invokeNative } from "./nativeBridge.js";
+import { blobToDataUrl, errorMessage } from "./utils.js";
+import { createWebRtcController } from "./webrtc.js";
 import {
   MessageType,
   decodeFrame,
@@ -113,14 +118,16 @@ let relayAuthenticated = false;
 let activeHostSecret = "";
 
 // ── Phase 2.2 Milestone C: WebRTC PeerConnection & SDP/ICE Signaling ─────────
-let webrtcPc = null;
-let webrtcDc = null;
-let webrtcControlDc = null;
-let webrtcGeneration = 0;
-let webrtcRole = null;
-let webrtcSelectedPairType = "unknown";
-let webrtcRemoteDescSet = false;
-let webrtcRemoteCandidateQueue = [];
+const webrtcState = {
+  pc: null,
+  dataChannel: null,
+  controlChannel: null,
+  generation: 0,
+  role: null,
+  selectedPairType: "unknown",
+  remoteDescriptionSet: false,
+  remoteCandidateQueue: [],
+};
 
 // Milestone C.1 / D: 5-second Diagnostic Telemetry Counters (Diagnostic-only)
 let diagRecvFrames = 0;
@@ -143,378 +150,34 @@ let diagMouseRelaySent = 0;
 let diagAckWebRtcSent = 0;
 let diagAckRelaySent = 0;
 
-const DIAG_MAX_BUFFER = 100;
-let diagLogQueue = [];
-let diagFlushTimer = null;
-
-function flushDiagLogs() {
-  diagFlushTimer = null;
-  if (diagLogQueue.length === 0) return;
-  const batch = diagLogQueue.splice(0, diagLogQueue.length);
-  if (window.__TAURI__?.core?.invoke) {
-    window.__TAURI__.core.invoke("append_diag_logs", { entries: batch }).catch(() => {});
-  }
-}
-
-function diagLog(level, tag, message, flushImmediately = false) {
-  const ts = new Date().toISOString();
-  const line = `[${ts}] [${level}] [${tag}] ${message}`;
-  if (level === "ERROR") console.error(line);
-  else if (level === "WARN") console.warn(line);
-  else console.log(line);
-
-  if (diagLogQueue.length >= DIAG_MAX_BUFFER) {
-    diagLogQueue.shift();
-  }
-  diagLogQueue.push(line);
-
-  if (flushImmediately) {
-    if (diagFlushTimer) {
-      clearTimeout(diagFlushTimer);
-      diagFlushTimer = null;
-    }
-    flushDiagLogs();
-  } else if (!diagFlushTimer) {
-    diagFlushTimer = setTimeout(flushDiagLogs, 1000);
-  }
-}
+const { log: diagLog } = createDiagnostics({ append: appendDiagnosticLogs });
 
 diagLog("INFO", "Gupt-UI", `Initialized (RTCPeerConnection=${typeof RTCPeerConnection === "function"})`, true);
 
-function cleanupWebRtcPeerConnection(caller = "unknown") {
-  const prevPcState = webrtcPc?.connectionState || "none";
-  const prevIceState = webrtcPc?.iceConnectionState || "none";
-  const prevCtrlState = webrtcControlDc?.readyState || "none";
-  const hadPc = !!webrtcPc || !!webrtcControlDc || !!webrtcDc;
+const {
+  cleanupWebRtcPeerConnection,
+  initWebRtcPeerConnection,
+  handleWebRtcSignaling,
+} = createWebRtcController({
+  state: webrtcState,
+  isHostApproved: () => hostApproved,
+  incrementControlRecv: () => { diagCtrlWebRtcRecv += 1; },
+  injectHostMousePayload,
+  injectHostKeyboardPayload,
+  getRelay: () => relay,
+  getSessionId: () => activeSessionId,
+  log: diagLog,
+  protocol: {
+    MessageType,
+    decodeMessages,
+    encodeWebRtcCandidate,
+    encodeWebRtcOffer,
+    encodeWebRtcAnswer,
+    decodeWebRtcSdp,
+    decodeWebRtcCandidate,
+  },
+});
 
-  webrtcGeneration += 1;
-  webrtcRemoteCandidateQueue = [];
-  webrtcRemoteDescSet = false;
-  webrtcSelectedPairType = "unknown";
-  webrtcRole = null;
-  if (webrtcControlDc) {
-    try { webrtcControlDc.close(); } catch (e) {}
-    webrtcControlDc = null;
-  }
-  if (webrtcDc) {
-    try { webrtcDc.close(); } catch (e) {}
-    webrtcDc = null;
-  }
-  if (webrtcPc) {
-    try { webrtcPc.close(); } catch (e) {}
-    webrtcPc = null;
-  }
-  if (hadPc) {
-    diagLog(
-      "INFO",
-      "WebRTC",
-      `PeerConnection closed and cleaned up (caller=${caller}, session=${activeSessionId || "none"}, pc=${prevPcState}, ice=${prevIceState}, ctrlDc=${prevCtrlState})`,
-      true
-    );
-  }
-}
-
-function classifyIcePairType(localType, remoteType) {
-  let cls = "unknown";
-  if (localType === "relay" || remoteType === "relay") cls = "TURN-relayed";
-  else if (localType === "srflx" || remoteType === "srflx" || localType === "prflx" || remoteType === "prflx") {
-    cls = "srflx";
-  } else if (localType === "host" && remoteType === "host") {
-    cls = "host-to-host";
-  }
-  return `${cls}(${localType || "unknown"}->${remoteType || "unknown"})`;
-}
-
-function setupControlDataChannel(ch, gen, localRole) {
-  ch.binaryType = "arraybuffer";
-  ch.onopen = () => {
-    if (gen !== webrtcGeneration) return;
-    diagLog("INFO", "WebRTC", `DataChannel OPEN: ${ch.label} (role=${localRole}, ordered=${ch.ordered})`, true);
-  };
-  ch.onclose = () => {
-    if (gen !== webrtcGeneration) return;
-    if (webrtcControlDc === ch) {
-      webrtcControlDc = null;
-    }
-    diagLog("INFO", "WebRTC", `DataChannel CLOSED: ${ch.label}`, true);
-  };
-  ch.onerror = (err) => {
-    if (gen !== webrtcGeneration) return;
-    diagLog("ERROR", "WebRTC", `DataChannel ERROR (${ch.label}): ${err?.message || err}`, true);
-  };
-  ch.onmessage = async (event) => {
-    if (gen !== webrtcGeneration) return;
-    try {
-      let buf = event.data;
-      if (buf instanceof Blob) {
-        buf = await buf.arrayBuffer();
-      } else if (ArrayBuffer.isView(buf)) {
-        buf = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-      }
-      if (!(buf instanceof ArrayBuffer)) return;
-
-      const messages = decodeMessages(buf);
-      for (const msg of messages) {
-        if (localRole === "host") {
-          if (!hostApproved) {
-            continue;
-          }
-          if (msg.type === MessageType.MouseEvent) {
-            diagCtrlWebRtcRecv += 1;
-            injectHostMousePayload(msg.payload);
-          } else if (msg.type === MessageType.KeyboardEvent) {
-            diagCtrlWebRtcRecv += 1;
-            injectHostKeyboardPayload(msg.payload);
-          } else if (msg.type === MessageType.FrameAck) {
-            diagCtrlWebRtcRecv += 1;
-          }
-        } else if (localRole === "controller") {
-          if (
-            msg.type === MessageType.FrameAck ||
-            msg.type === MessageType.MouseEvent ||
-            msg.type === MessageType.KeyboardEvent
-          ) {
-            diagCtrlWebRtcRecv += 1;
-          }
-        }
-      }
-    } catch (err) {
-      diagLog("WARN", "WebRTC", `gupt-control onmessage decode error: ${err?.message || err}`);
-    }
-  };
-}
-
-async function flushWebRtcCandidateQueue() {
-  if (!webrtcPc || !webrtcRemoteDescSet) return;
-  while (webrtcRemoteCandidateQueue.length > 0) {
-    const item = webrtcRemoteCandidateQueue.shift();
-    try {
-      await webrtcPc.addIceCandidate(item);
-      diagLog("INFO", "WebRTC", `Added queued remote ICE candidate (${item.candidate?.slice(0, 60) || ""})`);
-    } catch (err) {
-      diagLog("WARN", "WebRTC", `Failed to add queued ICE candidate: ${err?.message || err}`);
-    }
-  }
-}
-
-async function initWebRtcPeerConnection(localRole, sessionId, isOfferer) {
-  cleanupWebRtcPeerConnection("initWebRtcPeerConnection");
-  const gen = webrtcGeneration;
-  webrtcRole = localRole;
-  if (typeof RTCPeerConnection !== "function") {
-    diagLog("ERROR", "WebRTC", "RTCPeerConnection is unavailable in this WebView runtime", true);
-    return;
-  }
-
-  try {
-    webrtcPc = new RTCPeerConnection({
-      iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
-    });
-    diagLog("INFO", "WebRTC", `PeerConnection created (role=${localRole}, session=${sessionId}, offerer=${isOfferer})`, true);
-  } catch (err) {
-    diagLog("ERROR", "WebRTC", `PeerConnection creation failed: ${err?.message || err}`, true);
-    return;
-  }
-
-  webrtcPc.onicegatheringstatechange = () => {
-    diagLog("INFO", "WebRTC", `iceGatheringState -> ${webrtcPc?.iceGatheringState || "closed"}`);
-  };
-
-  webrtcPc.onicecandidate = (event) => {
-    if (event.candidate && event.candidate.candidate) {
-      diagLog("INFO", "WebRTC", `Local ICE candidate (${localRole}): ${event.candidate.candidate}`);
-      if (relay?.readyState === WebSocket.OPEN) {
-        relay.send(
-          encodeWebRtcCandidate(
-            sessionId,
-            localRole,
-            event.candidate.sdpMid ?? "",
-            typeof event.candidate.sdpMLineIndex === "number" ? event.candidate.sdpMLineIndex : 0,
-            event.candidate.usernameFragment ?? "",
-            event.candidate.candidate
-          )
-        );
-      }
-    } else if (!event.candidate) {
-      diagLog("INFO", "WebRTC", `Local ICE gathering complete (${localRole})`);
-    }
-  };
-
-  webrtcPc.onconnectionstatechange = () => {
-    if (gen !== webrtcGeneration) return;
-    const state = webrtcPc?.connectionState;
-    const lvl = state === "failed" ? "ERROR" : "INFO";
-    diagLog(lvl, "WebRTC", `connectionState -> ${state} (session=${sessionId})`, state === "connected" || state === "failed");
-    if (state === "failed") {
-      cleanupWebRtcPeerConnection("pc-connection-failed");
-    }
-  };
-
-  webrtcPc.oniceconnectionstatechange = () => {
-    if (gen !== webrtcGeneration) return;
-    const iceState = webrtcPc?.iceConnectionState;
-    const lvl = iceState === "failed" ? "ERROR" : "INFO";
-    diagLog(lvl, "WebRTC", `iceConnectionState -> ${iceState}`, iceState === "connected" || iceState === "failed");
-    if (iceState === "connected" || iceState === "completed") {
-      try {
-        webrtcPc?.getStats?.().then((stats) => {
-          if (gen !== webrtcGeneration) return;
-          let selectedPairId = null;
-          stats.forEach((report) => {
-            if (report.type === "transport" && report.selectedCandidatePairId) {
-              selectedPairId = report.selectedCandidatePairId;
-            }
-          });
-          let selectedReport = selectedPairId ? stats.get(selectedPairId) : null;
-          if (!selectedReport) {
-            stats.forEach((report) => {
-              if (!selectedReport && report.type === "candidate-pair" && report.nominated && report.state === "succeeded") {
-                selectedReport = report;
-              }
-            });
-          }
-          if (selectedReport) {
-            const local = stats.get(selectedReport.localCandidateId);
-            const remote = stats.get(selectedReport.remoteCandidateId);
-            const pairType = classifyIcePairType(local?.candidateType, remote?.candidateType);
-            webrtcSelectedPairType = pairType;
-            diagLog(
-              "INFO",
-              "WebRTC",
-              `Selected ICE pair: type=${pairType} local=${local?.candidateType} remote=${remote?.candidateType} proto=${local?.protocol}`,
-              true
-            );
-          }
-        }).catch(() => {});
-      } catch (e) {}
-    }
-  };
-
-  webrtcPc.ondatachannel = (event) => {
-    if (gen !== webrtcGeneration) return;
-    const ch = event.channel;
-    diagLog("INFO", "WebRTC", `Remote DataChannel received: ${ch.label}`, true);
-    if (ch.label === "gupt-control") {
-      webrtcControlDc = ch;
-      setupControlDataChannel(ch, gen, localRole);
-    } else {
-      webrtcDc = ch;
-      webrtcDc.onopen = () => {
-        if (gen !== webrtcGeneration) return;
-        diagLog("INFO", "WebRTC", `DataChannel OPEN: ${webrtcDc?.label}`, true);
-      };
-      webrtcDc.onclose = () => {
-        if (gen !== webrtcGeneration) return;
-        diagLog("INFO", "WebRTC", `DataChannel CLOSED: ${webrtcDc?.label}`, true);
-      };
-      webrtcDc.onerror = (err) => {
-        if (gen !== webrtcGeneration) return;
-        diagLog("ERROR", "WebRTC", `DataChannel ERROR (${webrtcDc?.label}): ${err?.message || err}`, true);
-      };
-    }
-  };
-
-  if (isOfferer) {
-    try {
-      webrtcDc = webrtcPc.createDataChannel("gupt-probe");
-      diagLog("INFO", "WebRTC", `Created DataChannel: ${webrtcDc.label}`, true);
-      webrtcDc.onopen = () => {
-        if (gen !== webrtcGeneration) return;
-        diagLog("INFO", "WebRTC", `DataChannel OPEN: ${webrtcDc?.label}`, true);
-      };
-      webrtcDc.onclose = () => {
-        if (gen !== webrtcGeneration) return;
-        diagLog("INFO", "WebRTC", `DataChannel CLOSED: ${webrtcDc?.label}`, true);
-      };
-      webrtcDc.onerror = (err) => {
-        if (gen !== webrtcGeneration) return;
-        diagLog("ERROR", "WebRTC", `DataChannel ERROR (${webrtcDc?.label}): ${err?.message || err}`, true);
-      };
-
-      webrtcControlDc = webrtcPc.createDataChannel("gupt-control", { ordered: true });
-      diagLog("INFO", "WebRTC", `Created DataChannel: gupt-control (ordered=${webrtcControlDc.ordered})`, true);
-      setupControlDataChannel(webrtcControlDc, gen, localRole);
-
-      const offer = await webrtcPc.createOffer();
-      await webrtcPc.setLocalDescription(offer);
-      if (relay?.readyState === WebSocket.OPEN) {
-        diagLog("INFO", "WebRTC", `Sending SDP Offer (role=${localRole}, len=${offer.sdp.length})`, true);
-        relay.send(encodeWebRtcOffer(sessionId, localRole, offer.sdp));
-      }
-    } catch (err) {
-      diagLog("ERROR", "WebRTC", `Offer creation/send failed: ${err?.message || err}`, true);
-    }
-  } else {
-    diagLog("INFO", "WebRTC", `PeerConnection ready as Answerer (role=${localRole}, session=${sessionId})`, true);
-  }
-}
-
-async function handleWebRtcSignaling(type, payload, localRole, expectedPeerRole, sessionId) {
-  if (type === MessageType.WebRtcOffer || type === MessageType.WebRtcAnswer) {
-    const parsed = decodeWebRtcSdp(payload);
-    if (!parsed || parsed.sessionId !== sessionId || parsed.role !== expectedPeerRole || !parsed.sdp) {
-      console.warn("[WebRTC] Rejected invalid/mismatched SDP message");
-      return;
-    }
-    if (type === MessageType.WebRtcOffer) {
-      diagLog("INFO", "WebRTC", `Received SDP Offer (role=${parsed.role}, len=${parsed.sdp.length})`, true);
-      if (!webrtcPc) {
-        await initWebRtcPeerConnection(localRole, sessionId, false);
-      }
-      if (!webrtcPc || webrtcRemoteDescSet) {
-        diagLog("WARN", "WebRTC", "Ignoring duplicate SDP Offer");
-        return;
-      }
-      try {
-        await webrtcPc.setRemoteDescription({ type: "offer", sdp: parsed.sdp });
-        webrtcRemoteDescSet = true;
-        diagLog("INFO", "WebRTC", "Applied remote SDP Offer", true);
-        await flushWebRtcCandidateQueue();
-        const answer = await webrtcPc.createAnswer();
-        await webrtcPc.setLocalDescription(answer);
-        if (relay?.readyState === WebSocket.OPEN) {
-          diagLog("INFO", "WebRTC", `Sending SDP Answer (role=${localRole}, len=${answer.sdp.length})`, true);
-          relay.send(encodeWebRtcAnswer(sessionId, localRole, answer.sdp));
-        }
-      } catch (err) {
-        diagLog("ERROR", "WebRTC", `Offer/Answer processing failed: ${err?.message || err}`, true);
-      }
-    } else {
-      if (!webrtcPc || webrtcRemoteDescSet) {
-        diagLog("WARN", "WebRTC", "Ignoring duplicate/unsolicited SDP Answer");
-        return;
-      }
-      try {
-        await webrtcPc.setRemoteDescription({ type: "answer", sdp: parsed.sdp });
-        webrtcRemoteDescSet = true;
-        diagLog("INFO", "WebRTC", "Applied remote SDP Answer", true);
-        await flushWebRtcCandidateQueue();
-      } catch (err) {
-        diagLog("ERROR", "WebRTC", `setRemoteDescription(Answer) failed: ${err?.message || err}`, true);
-      }
-    }
-  } else if (type === MessageType.WebRtcCandidate) {
-    const parsed = decodeWebRtcCandidate(payload);
-    if (!parsed || parsed.sessionId !== sessionId || parsed.role !== expectedPeerRole || !parsed.candidate) {
-      return;
-    }
-    const candInit = {
-      candidate: parsed.candidate,
-      sdpMid: parsed.sdpMid || null,
-      sdpMLineIndex: parsed.sdpMLineIndex >= 0 ? parsed.sdpMLineIndex : 0,
-    };
-    if (!webrtcPc || !webrtcRemoteDescSet) {
-      webrtcRemoteCandidateQueue.push(candInit);
-    } else {
-      try {
-        await webrtcPc.addIceCandidate(candInit);
-        console.log("[WebRTC] Added remote ICE candidate");
-      } catch (err) {
-        console.warn("[WebRTC] addIceCandidate failed:", err);
-      }
-    }
-  }
-}
 let relay = null;
 let remoteWidth = 0;
 let remoteHeight = 0;
@@ -532,9 +195,6 @@ let viewMode = "contain";
 let streamScale = 1;
 let lastErrorReportAt = 0;
 let clipboardSyncEnabled = true;
-let lastLocalClipboardText = "";
-let lastRemoteClipboardText = "";
-let isPollingClipboard = false;
 let isSessionConnected = false;
 
 clientModeBtn.addEventListener("click", () => setMode("client"));
@@ -933,7 +593,7 @@ let pendingMouseMove = null;
 function processMouseInjection(mouseData) {
   // Discard moves or coalesce if an IPC call is already in flight
   if (mouseData.button !== 255 || mouseData.wheelDelta !== 0) {
-    window.__TAURI__.core.invoke("inject_mouse", mouseData).catch((err) => {
+    invokeNative("inject_mouse", mouseData).catch((err) => {
       console.error("Mouse click injection error:", err);
     });
     return;
@@ -945,7 +605,7 @@ function processMouseInjection(mouseData) {
   }
 
   isInjectingMouse = true;
-  window.__TAURI__.core.invoke("inject_mouse", mouseData)
+  invokeNative("inject_mouse", mouseData)
     .catch((err) => console.error(err))
     .finally(() => {
       isInjectingMouse = false;
@@ -984,7 +644,7 @@ approveHostBtn?.addEventListener("click", () => resolveHostApproval(true));
 rejectHostBtn?.addEventListener("click", () => resolveHostApproval(false));
 
 function injectHostMousePayload(payload) {
-  if (!window.__TAURI__ || !window.__TAURI__.core || payload.byteLength < 14) return;
+  if (!hasNativeBridge() || payload.byteLength < 14) return;
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   const x = view.getFloat32(0, true);
   const y = view.getFloat32(4, true);
@@ -1003,11 +663,11 @@ function injectHostMousePayload(payload) {
 }
 
 function injectHostKeyboardPayload(payload) {
-  if (!window.__TAURI__ || !window.__TAURI__.core || payload.byteLength < 3) return;
+  if (!hasNativeBridge() || payload.byteLength < 3) return;
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   const keycode = view.getUint16(0, true);
   const isDown = view.getUint8(2) !== 0;
-  window.__TAURI__.core.invoke("inject_keyboard", {
+  invokeNative("inject_keyboard", {
     keycode,
     is_down: isDown,
     isDown,
@@ -1158,9 +818,9 @@ function sendInput(bytes) {
 }
 
 function sendControlPacket(kind, bytes) {
-  if (webrtcControlDc && webrtcControlDc.readyState === "open") {
+  if (webrtcState.controlChannel && webrtcState.controlChannel.readyState === "open") {
     try {
-      webrtcControlDc.send(bytes);
+      webrtcState.controlChannel.send(bytes);
       diagCtrlWebRtcSent += 1;
       if (kind === "mouse") diagMouseWebRtcSent += 1;
       else if (kind === "keyboard") diagKbdWebRtcSent += 1;
@@ -1507,83 +1167,22 @@ function encodeBrowserFrame(width, height, jpeg) {
   return encodeMessage(MessageType.FrameData, payload);
 }
 
-async function readLocalClipboard() {
-  if (window.__TAURI__?.core?.invoke) {
-    try {
-      return await window.__TAURI__.core.invoke("read_clipboard");
-    } catch (e) {
-      console.warn("Tauri read_clipboard failed:", e);
-    }
-  }
-  if (navigator.clipboard?.readText) {
-    try {
-      return await navigator.clipboard.readText();
-    } catch (e) {
-      // ignore
-    }
-  }
-  return null;
-}
-
-async function writeLocalClipboard(text) {
-  if (window.__TAURI__?.core?.invoke) {
-    try {
-      await window.__TAURI__.core.invoke("write_clipboard", { text });
-      return true;
-    } catch (e) {
-      console.warn("Tauri write_clipboard failed:", e);
-    }
-  }
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch (e) {
-      console.warn("navigator.clipboard.writeText failed:", e);
-    }
-  }
-  return false;
-}
-
-function sendClipboardTextValue(text) {
-  lastLocalClipboardText = text;
-  sendInput(encodeClipboardText(text));
-}
-
-async function receiveClipboardText(payload, options = {}) {
-  try {
-    const { text } = decodeClipboardText(payload);
-    if (!clipboardSyncEnabled || !text) return;
-    if (text === lastRemoteClipboardText || text === lastLocalClipboardText) return;
-
-    lastRemoteClipboardText = text;
-    lastLocalClipboardText = text;
-    await writeLocalClipboard(text);
-    console.log("[CLIPBOARD] Synced from remote, length:", text.length);
-  } catch (err) {
-    reportError("clipboard-receive", err);
-  }
-}
-
-async function pollClipboardSync(options = {}) {
-  if (!clipboardSyncEnabled || isPollingClipboard || relay?.readyState !== WebSocket.OPEN) return;
-
-  isPollingClipboard = true;
-  try {
-    const text = await readLocalClipboard();
-    if (text !== null && text !== "" && text !== lastLocalClipboardText && text !== lastRemoteClipboardText) {
-      lastLocalClipboardText = text;
-      sendClipboardTextValue(text);
-      console.log("[CLIPBOARD] Sent local clipboard to remote, length:", text.length);
-    }
-  } catch (err) {
-    if (options.reportBlocked) {
-      reportError("clipboard-sync-poll", err);
-    }
-  } finally {
-    isPollingClipboard = false;
-  }
-}
+const {
+  readLocalClipboard,
+  writeLocalClipboard,
+  sendClipboardTextValue,
+  receiveClipboardText,
+  pollClipboardSync,
+} = createClipboardSync({
+  isEnabled: () => clipboardSyncEnabled,
+  getRelay: () => relay,
+  sendInput,
+  reportError,
+  encodeClipboardText,
+  decodeClipboardText,
+  hasNativeBridge,
+  invokeNative,
+});
 
 async function reportError(context, err) {
   const now = Date.now();
@@ -1592,8 +1191,8 @@ async function reportError(context, err) {
 
   const message = errorMessage(err);
   const screenshotDataUrl = await captureErrorScreenshot().catch(() => null);
-  if (window.__TAURI__?.core) {
-    window.__TAURI__.core.invoke("save_error_report", {
+  if (hasNativeBridge()) {
+    invokeNative("save_error_report", {
       role: mode,
       context,
       message,
@@ -1618,24 +1217,7 @@ async function captureErrorScreenshot() {
   return null;
 }
 
-function blobToDataUrl(blob) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(blob);
-  });
-}
 
-function errorMessage(err) {
-  if (err instanceof Error) return `${err.name}: ${err.message}\n${err.stack || ""}`;
-  if (typeof err === "string") return err;
-  try {
-    return JSON.stringify(err);
-  } catch {
-    return String(err);
-  }
-}
 
 setMode("client");
 
@@ -1725,17 +1307,17 @@ setInterval(() => {
   diagAckWebRtcSent = 0;
   diagAckRelaySent = 0;
 
-  const ctrlActive = webrtcControlDc?.readyState === "open" ? "webrtc" : "relay";
+  const ctrlActive = webrtcState.controlChannel?.readyState === "open" ? "webrtc" : "relay";
   const phase = isSessionConnected ? "connected" : (hostApproved ? "hosting" : (!viewer.hidden ? "connecting" : "idle"));
   diagLog(
     "INFO",
     "DIAG-CTRL 5s",
-    `phase=${phase} ctrlTx=${ctrlActive} ctrlDc=${webrtcControlDc?.readyState || "none"} pair=${webrtcSelectedPairType} ` +
+    `phase=${phase} ctrlTx=${ctrlActive} ctrlDc=${webrtcState.controlChannel?.readyState || "none"} pair=${webrtcState.selectedPairType} ` +
       `recv=${recv} (${(recv / 5).toFixed(1)} fps) rend=${rend} drop=${drop} ` +
       `avgKB=${recv ? (bytes / 1024 / recv).toFixed(1) : "0.0"} maxKB=${(maxB / 1024).toFixed(1)} ` +
       `avgDecMs=${rend ? (decMs / rend).toFixed(1) : "0.0"} avgRendMs=${rend ? (rendMs / rend).toFixed(1) : "0.0"} ` +
       `pendQ=${pendingFrames.length} ws=${relay ? relay.readyState : -1} wsBuf=${relay ? relay.bufferedAmount : 0} ` +
-      `pc=${webrtcPc?.connectionState || "none"} ice=${webrtcPc?.iceConnectionState || "none"} gather=${webrtcPc?.iceGatheringState || "none"} dc=${webrtcDc?.readyState || "none"} ` +
+      `pc=${webrtcState.pc?.connectionState || "none"} ice=${webrtcState.pc?.iceConnectionState || "none"} gather=${webrtcState.pc?.iceGatheringState || "none"} dc=${webrtcState.dataChannel?.readyState || "none"} ` +
       `ctrlW=${cWSent}/${cWRecv} ctrlR=${cRSent}/${cRRecv} kbd=${kbdW}/${kbdR} mouse=${mW}/${mR} ack=${ackW}/${ackR} ctrlFail=${cFail}`
   );
 }, 5000);
