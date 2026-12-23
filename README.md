@@ -266,3 +266,11 @@ Commit: `86c336a` — `fix: migrate macOS workflows to supported runner`
 ### Validation status
 
 Previously recorded local validation passed for the Mac Node.js tests and Vite production frontend build. Rust/Tauri packaging could not be validated on the local Windows development machine. The GitHub Actions run on `macos-15` must finish before reporting a successful native build or DMG artifact.
+
+## 12. Architecture review and expanded test coverage
+
+The Rust `gupt-core` boundary is a useful platform-neutral foundation, but the frontend's large `src/main.js` still combines UI, session orchestration, WebRTC, relay and frame/input behavior. Split it incrementally into focused modules while preserving the Common codec boundary. The Tauri `main.rs` should likewise delegate diagnostics, clipboard, input and platform capabilities to separate modules. Native macOS screen capture remains incomplete and needs real-device implementation and validation.
+
+The default Node test command now includes the Common codec integration test as well as the existing host lifecycle, relay lifecycle, WebRTC control, signaling-state and cross-platform tests. Rust core tests were expanded to cover invalid session IDs, capture startup failure, operations outside hosting, input forwarding while hosting and stop-state cleanup. Rust tests run in macOS CI; local Rust/Tauri execution was unavailable in the Windows development environment during this review.
+
+See [Architecture quality review and test strategy](https://github.com/WhiteboxHub/project-gupt-common/blob/mahi_dev_gupt/docs/architecture-quality-review.md) for the cross-repository assessment and remaining hardware, security and packaging gaps.
