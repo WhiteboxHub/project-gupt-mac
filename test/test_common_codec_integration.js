@@ -1,0 +1,16 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import * as common from "../../project-gupt-common/js/remote-desktop.mjs";
+import * as frontend from "../apps/gupt-desktop/src/protocol.js";
+assert.equal(frontend.encodeConnectRequest, common.encodeConnectRequest);
+assert.equal(frontend.decodeMessages, common.decodeMessages);
+assert.equal(frontend.encodeFrameAck, common.encodeFrameAck);
+const req = frontend.decodeMessages(frontend.encodeConnectRequest("1234abcd"));
+assert.equal(req[0].type, common.MessageType.ConnectRequest);
+assert.equal(req[0].payload.byteLength, 96);
+const main = fs.readFileSync(new URL("../apps/gupt-desktop/src/main.js", import.meta.url), "utf8");
+assert.match(main, /type: "relay_auth", role: "client", sessionId: session/);
+assert.match(main, /relay_auth_ok" && parsed.role === "client" && parsed.sessionId === activeSessionId/);
+assert.match(main, /if \(!relayAuthenticated\) return;/);
+assert.match(main, /cleanupWebRtcPeerConnection\("relay-pair-disconnected"\)/);
+console.log("PASS: Mac uses the Common codec directly and requires relay authentication");
