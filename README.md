@@ -1,27 +1,234 @@
-# Gupt macOS
+# GUPT macOS
 
-Standalone macOS desktop application workspace, migrated from WhiteboxHub/project-gupt-windows-app branch `jatin_dev` at `04fae89be51c40baabd901562d0bf3c6a3433fba`.
+GUPT macOS is the macOS desktop application repository in the four-repository GUPT architecture. It contains a Tauri 2 desktop shell, a JavaScript user interface and session/transport orchestration layer, and a Rust core intended to isolate platform-independent remote-desktop behavior from operating-system integration.
 
-- `apps/gupt-desktop/`: Tauri 2 desktop shell (JavaScript frontend, Rust backend, macOS bundle metadata and icons).
-- `crates/gupt-core/`: Rust session, protocol and platform abstraction foundation.
-- `test/`: migrated Node.js protocol and lifecycle harnesses.
+> **Current implementation status:** This repository is a migrated Tauri workspace and cross-platform foundation, not a completed native macOS remote-desktop backend. The JavaScript shell contains host/viewer, relay and WebRTC flows. Rust provides Tauri commands for input, clipboard, diagnostics and platform capability reporting. The Rust macOS screen-capture backend remains a scaffold and must be implemented and validated on a real Mac before claiming full native host capability.
 
-## Build on macOS
+## 1. Role in the GUPT ecosystem
 
-Install Rust, Node.js and the Xcode command-line tools, then from the repository root:
+| Repository | Responsibility |
+|---|---|
+| `project-gupt-windows-app` | Native Windows host/viewer and Windows-specific capture/input/networking |
+| **`project-gupt-mac`** | macOS desktop shell, macOS platform integration and viewer/host experience |
+| `project-gupt-ai` | AI interview workflow, LLM/STT providers and session memory |
+| `project-gupt-common` | Shared wire protocol, schemas, C++/JavaScript codecs and signaling/relay service |
+
+This repository owns the macOS user experience and platform-specific capabilities. It should consume the shared contracts from Common rather than defining an independent binary protocol. AI business logic should remain in the AI repository.
+
+## 2. Architecture
+
+```mermaid
+flowchart TB
+    USER[macOS user]
+    subgraph APP[GUPT Tauri desktop]
+      UI[HTML / CSS / JavaScript UI]
+      SESSION[Host / viewer session controller]
+      RTC[WebRTC peer connection and data channels]
+      RELAY[WebSocket relay client]
+      CODEC[Common JavaScript protocol codec]
+      TAURI[Tauri invoke bridge]
+      RUST[Rust command layer]
+      CORE[gupt-core Rust crate]
+      OS[macOS platform APIs / permissions]
+    end
+    COMMON[project-gupt-common signaling and contracts]
+    WIN[Windows GUPT client]
+    AI[project-gupt-ai FastAPI service]
+    USER --> UI
+    UI --> SESSION
+    SESSION --> RTC
+    SESSION --> RELAY
+    SESSION --> CODEC
+    UI <--> TAURI
+    TAURI --> RUST
+    RUST --> CORE
+    RUST --> OS
+    RELAY <--> COMMON
+    RTC <--> WIN
+    UI -->|future / configured integration| AI
+```
+
+### Main runtime responsibilities
+
+- **Frontend:** Presents launcher and viewer UI, host/client modes, session controls, approval dialog, remote canvas, connection status, reconnect controls, clipboard settings and diagnostics.
+- **Session controller:** Coordinates host/client lifecycle, WebSocket relay, WebRTC negotiation, frame handling, input events, reconnects and peer cleanup.
+- **Protocol codec:** Imports the JavaScript codec from the sibling `project-gupt-common` checkout via `src/protocol.js`. The shared codec owns message IDs and binary serialization.
+- **Tauri/Rust bridge:** Exposes native commands for platform capabilities, keyboard/mouse injection, clipboard access, diagnostic logs and error reports.
+- **gupt-core:** Defines platform-neutral session state, frame/input types, protocol types and a backend trait so the desktop shell can eventually use native capture/transport implementations behind a stable interface.
+- **Platform backend:** Owns screen capture, OS permission checks and input injection. macOS-specific capture is not yet complete in the current Rust core.
+
+## 3. Connection and data flow
+
+### Host / remote-control session
+
+1. The user selects Host mode and starts a session.
+2. The client obtains a session registration from the shared signaling service and receives a session ID and host secret.
+3. The host connects to the authenticated relay endpoint and sends a `relay_auth` message containing its role, session ID and host secret.
+4. The viewer connects as the client role and authenticates its session admission.
+5. The host receives a connection request and must obtain explicit user approval before enabling remote input or sharing protected data.
+6. The peers exchange WebRTC offer/answer and ICE candidates through the signaling relay. The application can use the relay transport when direct peer connectivity is unavailable or not selected.
+7. Desktop frames flow from host to viewer. The viewer decodes and renders frames to the canvas. Mouse and keyboard events flow in the reverse direction after approval.
+8. Clipboard messages are synchronized when the feature is enabled.
+9. On disconnect or peer change, WebRTC resources, relay sockets, queued frames and consent state must be cleaned up.
+
+The exact signaling route and message formats must match the versioned contract in `project-gupt-common`. Never bypass authentication or host approval to make two incompatible branches connect.
+
+### WebRTC transport
+
+The JavaScript session layer creates an `RTCPeerConnection`, exchanges SDP offers/answers and ICE candidates, manages data channels and records connection diagnostics. It tracks connection generations to avoid stale callbacks from an earlier connection modifying a newer session. It also tracks selected ICE pair type and data-channel/relay activity for diagnostics.
+
+A STUN server is currently configured in the frontend. A production deployment that requires TURN relay fallback must configure and validate TURN infrastructure; STUN alone does not guarantee connectivity through every NAT/firewall.
+
+### Frame delivery and rendering
+
+The host-side browser capture path obtains video frames, encodes them as JPEG and sends protocol-framed data. The viewer receives messages, decodes frame metadata and JPEG payloads, and renders to a canvas. The current frontend uses bounded pending-frame behavior and relay-buffer thresholds to avoid unbounded latency buildup. Hardware-accelerated/native capture and video encoding remain platform-backend work.
+
+### Input and clipboard
+
+- Viewer mouse coordinates are normalized before being encoded into the shared protocol.
+- Keyboard events use Windows virtual-key identifiers as the cross-platform input representation and are mapped to native macOS key events by the Rust layer.
+- Rust uses the Enigo and Core Graphics integrations present in the current implementation for input handling.
+- Clipboard read/write operations are exposed through Tauri commands and the frontend sends/receives shared clipboard text messages.
+- Host approval must gate input injection, and clipboard synchronization must respect the user's selected setting.
+
+## 4. Rust core design
+
+The crate at `crates/gupt-core/` is a dependency-light foundation for platform-neutral behavior.
+
+| Module | Responsibility |
+|---|---|
+| `engine.rs` | `GuptEngine` and session states such as Idle, Hosting, Viewing, Reconnecting and Stopped |
+| `protocol.rs` | Session IDs, frame packets and control-event abstractions |
+| `types.rs` | Desktop frames, pixel formats, dirty regions and normalized input event types |
+| `platform/mod.rs` | Platform backend trait, capabilities and backend factory |
+| `platform/macos.rs` | macOS backend adapter scaffold |
+| `platform/windows.rs` | Windows backend adapter scaffold |
+
+The engine validates session IDs, starts capture through the backend abstraction, returns frames while hosting, and applies remote input only while in the hosting state. Unit tests use a fake backend to validate the engine independently of real OS capture.
+
+The Tauri application crate is currently excluded from the root Cargo workspace and has its own Cargo manifest/lockfile. The root workspace tests the portable core; the Tauri app is built from its own directory/CLI.
+
+## 5. Tauri native command bridge
+
+The Rust Tauri entry point (`apps/gupt-desktop/src-tauri/src/main.rs`) currently exposes commands including:
+
+- `platform_capabilities`: reports OS and capability flags.
+- `inject_input_preview`, `inject_mouse`, `inject_keyboard`: validate/translate and inject input through the native input adapter.
+- `read_clipboard`, `write_clipboard`: native clipboard operations.
+- `append_diag_logs`: persist bounded diagnostic log batches.
+- Error-report and diagnostic output helpers.
+
+The bridge is the boundary for privileged OS operations. Keep those operations out of arbitrary frontend code, validate all command inputs, and use least-privilege OS permissions.
+
+## 6. Repository layout
+
+```text
+project-gupt-mac/
+├── apps/
+│   └── gupt-desktop/
+│       ├── index.html
+│       ├── package.json
+│       ├── src/
+│       │   ├── main.js       # UI, session, relay, WebRTC, frames, input, clipboard
+│       │   ├── protocol.js   # Re-export of Common JavaScript codec
+│       │   └── styles.css
+│       └── src-tauri/
+│           ├── Cargo.toml
+│           ├── tauri.conf.json
+│           ├── Info.plist
+│           ├── build.rs
+│           ├── icons/
+│           └── src/main.rs   # Native Tauri commands and OS integrations
+├── crates/
+│   └── gupt-core/
+│       └── src/
+│           ├── engine.rs
+│           ├── protocol.rs
+│           ├── types.rs
+│           └── platform/
+├── test/                     # Node.js protocol, WebRTC and lifecycle tests
+├── Cargo.toml                # Root workspace for gupt-core
+├── MIGRATION.md
+├── NEXT_STEPS.md
+├── TESTING.md
+└── README.md
+```
+
+## 7. Development requirements
+
+Build the native macOS application on macOS. Required tools:
+- Rust toolchain (stable; edition 2021).
+- Node.js and npm.
+- Xcode Command Line Tools.
+- macOS SDK and the permission environment required by the native integrations.
+
+### Test the Rust core
+
+From the repository root:
 
 ```sh
 cargo test --locked
+```
+
+### Install frontend dependencies and build the Tauri app
+
+```sh
 npm ci --prefix apps/gupt-desktop
+npm --prefix apps/gupt-desktop run build
 npm --prefix apps/gupt-desktop run tauri -- build
 ```
 
-Expected native outputs are under `apps/gupt-desktop/src-tauri/target/release/bundle/`. Actual macOS capture, input, screen recording and Accessibility permissions must be verified on a Mac.
+Or run the Tauri development app:
 
-## Architecture and compatibility
+```sh
+npm --prefix apps/gupt-desktop run tauri:dev
+```
 
-This is a faithful import of the existing Tauri workspace, not a rewrite in Swift. The original platform adapters remain intact; the Rust macOS capture backend is a scaffold, while the Tauri shell includes browser screen sharing, Quartz input and clipboard integrations. The legacy Windows code and signaling service remain outside this repository.
+Expected bundle outputs are under `apps/gupt-desktop/src-tauri/target/release/bundle/`. A successful compile does not prove that macOS screen recording, Accessibility permissions, capture, input injection or cross-platform interoperability work; these require real-device validation.
 
-The imported JavaScript protocol contains message types 1–21, host relay-auth events, and WebRTC signaling. The current Common migration from `mahi_dev` covers the earlier V1 types 1–9 and does not implement this newer authenticated relay contract. Do not deploy or downgrade either leg to force interoperability; reconcile Common, Windows and Mac protocols first.
+## 8. Tests and validation
 
-See TESTING.md and MIGRATION.md.
+The `test/` directory contains Node.js harnesses for:
+- Common codec integration.
+- Cross-platform WebRTC signaling.
+- macOS host lifecycle and relay lifecycle.
+- WebRTC control channel behavior.
+- WebRTC signaling state transitions.
+
+Run the Node test files with Node.js from the test directory (or the package's configured test command). Keep fixtures aligned with Common and add end-to-end tests with the Windows app for both host/viewer directions.
+
+Before release, validate:
+1. First-run permissions and denial/retry flows for Screen Recording and Accessibility.
+2. Host approval and consent reset after peer disconnect/reconnect.
+3. Windows-to-Mac and Mac-to-Windows mouse/keyboard mapping.
+4. Multi-monitor selection and display scaling.
+5. Clipboard synchronization and opt-out.
+6. WebRTC direct path and relay fallback under restrictive networks.
+7. Frame latency, reconnect behavior, CPU/GPU usage and memory stability.
+8. Signed/notarized macOS packaging on supported macOS versions.
+
+## 9. Security and privacy
+
+- Treat session IDs as locators, not as proof of user identity.
+- Protect host secrets and never log or commit them.
+- Require explicit host consent before enabling remote control, capture sharing or clipboard transfer.
+- Reset approval and tear down the peer pair after a peer disconnect; a replacement peer must not inherit prior approval.
+- Validate all remote input and protocol payloads before native injection.
+- Request only the macOS permissions required for the selected feature and explain why they are needed.
+- Use TLS for signaling and relay connections. Configure TURN securely if deployed.
+- Avoid logging transcripts, clipboard contents, screenshots or credentials in diagnostic logs.
+
+## 10. Migration and interoperability status
+
+This repository was migrated from the Windows repository's `jatin_dev` branch at commit `04fae89be51c40baabd901562d0bf3c6a3433fba`. The migration provenance and omitted source components are documented in `MIGRATION.md`.
+
+The frontend expects the newer extended remote-desktop protocol and authenticated `/relay-v2` handshake. The current Common branch contains extended message IDs and the authenticated relay-v2 server, but all desktop adapters must be verified against the exact same contract. The Windows native C++ app remains the production Windows implementation; the Rust Windows backend in this repository is not a replacement yet.
+
+Recommended implementation sequence:
+1. Stabilize Common contracts and cross-language fixtures.
+2. Keep `gupt-core` independent of Tauri and OS APIs.
+3. Complete and validate the macOS viewer path first.
+4. Implement ScreenCaptureKit-based macOS host capture and explicit permission UX.
+5. Validate Windows/Mac interoperability in both directions.
+6. Add robust TURN fallback and measured low-latency video paths.
+7. Only then consider replacing the current Windows native backend with the Rust implementation.

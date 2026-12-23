@@ -1,0 +1,34 @@
+name: macOS Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
+        run: npm --prefix apps/gupt-desktop install --no-audit --no-fund
+
+      - name: Build Tauri bundles
+        run: npm --prefix apps/gupt-desktop run tauri:build
+
+      - name: Publish DMG
+        uses: softprops/action-gh-release@v2
+        with:
+          files: apps/gupt-desktop/src-tauri/target/release/bundle/dmg/*.dmg
+          generate_release_notes: true

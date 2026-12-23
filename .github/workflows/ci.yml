@@ -1,0 +1,56 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [main, dev, mahi_dev_gupt]
+  pull_request:
+    branches: [main, dev, mahi_dev_gupt]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-build:
+    name: Rust, frontend, and Tauri build
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test Rust core
+        run: cargo test --workspace
+
+      - name: Run desktop protocol and lifecycle tests
+        run: npm --prefix test test
+
+      - name: Install desktop frontend dependencies
+        run: npm --prefix apps/gupt-desktop install --no-audit --no-fund
+
+      - name: Build frontend
+        run: npm --prefix apps/gupt-desktop run build
+
+      - name: Build Tauri application
+        run: npm --prefix apps/gupt-desktop run tauri:build
+
+      - name: Upload macOS bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: gupt-macos-bundle
+          path: apps/gupt-desktop/src-tauri/target/release/bundle/**
+          if-no-files-found: error
+          retention-days: 14
