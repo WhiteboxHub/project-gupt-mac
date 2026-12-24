@@ -49,9 +49,6 @@ jobs:
       - name: Test Rust core
         run: cargo test --workspace
 
-      - name: Test Tauri command modules
-        run: cargo test --manifest-path apps/gupt-desktop/src-tauri/Cargo.toml
-
       - name: Run desktop protocol and lifecycle tests
         run: npm --prefix test test
 
@@ -62,6 +59,9 @@ jobs:
         env:
           VITE_GUPT_SIGNALING_URL: ${{ vars.GUPT_SIGNALING_URL }}
         run: npm --prefix apps/gupt-desktop run build
+
+      - name: Test Tauri command modules
+        run: cargo test --manifest-path apps/gupt-desktop/src-tauri/Cargo.toml
 
       - name: Build Tauri application
         env:
