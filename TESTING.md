@@ -1,10 +1,19 @@
-# Testing Gupt macOS
+# Testing GUPT macOS
 
-Run `cargo test --locked` at the workspace root for the dependency-light Rust core. Run `npm --prefix test test` for the migrated Node.js protocol, host lifecycle, relay lifecycle and WebRTC mock/golden-fixture tests. The cross-language fixture test only validates C++-generated fixtures when supplied; otherwise it checks JavaScript serialization and writes fixtures for later comparison.
+Run from the repository root with the sibling Common checkout available.
 
-For frontend build: `npm ci --prefix apps/gupt-desktop`, then `npm --prefix apps/gupt-desktop run build`.
+- cargo test --locked
+- npm ci --prefix ../project-gupt-common/services/signaling
+- npm --prefix test test
+- npm ci --prefix apps/gupt-desktop
+- npm --prefix apps/gupt-desktop run build
 
-On a Mac: `npm --prefix apps/gupt-desktop run tauri -- build`.
-Verify host consent, native input, clipboard, screen capture permissions, reconnect and remote sessions with a compatible signaling service and peer. Windows-only build/test results cannot establish these macOS behaviors.
+The Node suite validates Common codec parity, server-version compatibility,
+host approval, relay lifecycle, WebRTC signaling/control and a Mac-to-Mac relay
+session against the local Common signaling server.
 
-Protocol compatibility with the current Common/Windows branch is pending; see MIGRATION.md.
+On macOS, also run npm --prefix apps/gupt-desktop run tauri:build.
+
+Real-device validation remains necessary for Screen Recording and Accessibility
+permissions, native capture, input injection, multi-monitor behavior, clipboard,
+reconnects, WebRTC direct/TURN-relayed paths and DMG packaging/signing.

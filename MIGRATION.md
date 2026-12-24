@@ -1,16 +1,45 @@
-# Migration provenance and follow-up
+# Migration record
 
-Source: WhiteboxHub/project-gupt-windows-app, origin/jatin_dev.
-Commit: 04fae89be51c40baabd901562d0bf3c6a3433fba.
-Imported path: CrossPlatform/ (flattened into this repository root).
-Imported 77 workspace files, including Cargo and npm locks, Tauri bundle configuration and binary icons; also 5 relevant tests from test/. Git archive provided a lossless byte-verified copy before local path/documentation adjustments.
+## Current Mac source sync — 24 December 2026
 
-The native C++ Windows tree, Windows CI pipeline, current Windows working-tree edits, and source branch signaling service were not transferred.
-The Rust core currently contains cross-platform abstractions and stub native capture implementations; retain it with its Tauri consumer until language-neutral contracts are reconciled with project-gupt-common.
+The Mac desktop app and Rust workspace on branch mahi_dev_gupt were replaced
+from WhiteboxHub/project-gupt-windows-app, branch mac-to-mac_dev, source commit
+64766c3728c48cb2473c695d6de5942c7b2a2de3.
 
-## Protocol reconciliation required
-- Source Mac frontend defines types 1–21, including frame acknowledgments, audio, refresh, monitor, encrypted messages and WebRTC offer/answer/candidate; Common from mahi_dev defines 1–9.
-- Source Mac host registers, gets hostSecret and expects relay_auth / relay_auth_ok. Earlier Common signaling service does not implement that handshake.
-- Compare source branch protocol and signaling changes with Common, preserve consent/authentication semantics, add cross-language fixture tests, then integrate the two native clients and test on macOS.
+Only the CrossPlatform workspace was imported. Windows-specific C++ application
+folders and the Windows repository's SignalingServer were not copied. The Mac
+repository's CI/release workflows, local documentation and compatible tests
+were retained and adjusted for the split repository layout.
 
-No deployment or remote push is part of this migration.
+The Mac frontend's protocol entry point re-exports the canonical codec from
+project-gupt-common/js/remote-desktop.mjs and adds the relay server-version
+helper required by the imported client. VITE_GUPT_SIGNALING_URL remains
+supported by the frontend and CI workflow.
+
+The pre-sync local state is preserved on branch
+backup/mahi_dev_gupt_before_mac_to_mac_dev_20261224.
+
+## Previous repository extraction
+
+The initial Mac repository extraction came from
+WhiteboxHub/project-gupt-windows-app, branch jatin_dev, commit
+04fae89be51c40baabd901562d0bf3c6a3433fba. The CrossPlatform workspace was
+flattened into the Mac repository root.
+
+## Current integration contract
+
+- The Mac app consumes shared message IDs and binary serialization from the
+  Common repository instead of carrying a second independent codec.
+- The imported Mac client supports the authenticated relay-v2 handshake and
+  detects legacy server versions to select the legacy relay route.
+- The current Common source branch contains both legacy /relay compatibility
+  and authenticated /relay-v2 support. Its deployed production revision must
+  still be verified separately before production rollout.
+- Mac-to-Mac relay integration tests use the Common signaling server from the
+  sibling repository. CI therefore checks out Common and installs its signaling
+  service dependencies before running the Mac test suite.
+- A passing test suite does not replace real-device checks for macOS screen
+  capture, Accessibility permissions, native input, network traversal and DMG
+  signing/notarization.
+
+This migration record describes the local source sync. Publishing the Mac branch does not deploy the signaling service or modify cloud resources.

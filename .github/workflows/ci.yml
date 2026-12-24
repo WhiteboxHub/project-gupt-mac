@@ -43,6 +43,9 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install Common signaling test dependencies
+        run: npm ci --prefix ../project-gupt-common/services/signaling --no-audit --no-fund
+
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
 
