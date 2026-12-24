@@ -263,6 +263,30 @@ body {
   color: var(--text-secondary);
 }
 
+.host-recording-notice {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  padding: 10px 12px;
+  border: 1px solid rgba(239, 68, 68, 0.42);
+  border-radius: 10px;
+  background: rgba(127, 29, 29, 0.24);
+  color: #fecaca;
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: center;
+}
+
+.host-recording-dot {
+  width: 9px;
+  height: 9px;
+  flex: 0 0 9px;
+  border-radius: 50%;
+  background: #ef4444;
+  box-shadow: 0 0 9px rgba(239, 68, 68, 0.8);
+}
+
 /* Viewer & Sidebar */
 #viewer {
   width: 100vw;

@@ -8,6 +8,8 @@ import {
   encodeMouseMove,
   encodeKeyboard,
   encodeClipboardText,
+  encodeRecordingState,
+  decodeRecordingState,
 } from "../apps/gupt-desktop/src/protocol.js";
 
 // Mirrors the macOS Host approval & streaming state machine in CrossPlatform/apps/gupt-desktop/src/main.js
@@ -22,6 +24,7 @@ class MacHostLifecycleHarness {
     this.injectedMouse = 0;
     this.injectedKeyboard = 0;
     this.receivedClipboard = 0;
+    this.hostRecordingNoticeVisible = false;
     this.framesSent = 0;
   }
 
@@ -52,6 +55,7 @@ class MacHostLifecycleHarness {
         this.hostApproved = false;
         this.hostApprovalPending = false;
         this.hostActive = false;
+        this.hostRecordingNoticeVisible = false;
         this.approvalModalVisible = false;
       } else if (!this.hostApproved) {
         continue;
@@ -61,6 +65,9 @@ class MacHostLifecycleHarness {
         this.injectedKeyboard += 1;
       } else if (msg.type === MessageType.ClipboardText) {
         this.receivedClipboard += 1;
+      } else if (msg.type === MessageType.RecordingState) {
+        const isRecording = decodeRecordingState(msg.payload);
+        if (isRecording !== null) this.hostRecordingNoticeVisible = isRecording;
       }
     }
   }
@@ -84,6 +91,7 @@ class MacHostLifecycleHarness {
     this.hostApproved = false;
     this.hostApprovalPending = false;
     this.hostActive = false;
+    this.hostRecordingNoticeVisible = false;
     this.approvalModalVisible = false;
   }
 
@@ -111,9 +119,11 @@ assert.strictEqual(h.framesSent, 0);
 h.onRelayMessage(encodeMouseMove(0.5, 0.5));
 h.onRelayMessage(encodeKeyboard(65, true));
 h.onRelayMessage(encodeClipboardText("evil"));
+h.onRelayMessage(encodeRecordingState(true));
 assert.strictEqual(h.injectedMouse, 0);
 assert.strictEqual(h.injectedKeyboard, 0);
 assert.strictEqual(h.receivedClipboard, 0);
+assert.strictEqual(h.hostRecordingNoticeVisible, false);
 
 // 3. ConnectRequest opens approval modal without starting streaming
 h.onRelayMessage(encodeConnectRequest("a1b2c3d4", "123456"));
@@ -144,9 +154,18 @@ h.onRelayMessage(encodeClipboardText("hello"));
 assert.strictEqual(h.injectedMouse, 1);
 assert.strictEqual(h.injectedKeyboard, 1);
 assert.strictEqual(h.receivedClipboard, 1);
+h.onRelayMessage(encodeRecordingState(true));
+assert.strictEqual(h.hostRecordingNoticeVisible, true);
+h.onRelayMessage(encodeRecordingState(false));
+assert.strictEqual(h.hostRecordingNoticeVisible, false);
+h.onRelayMessage(encodeRecordingState(true));
+assert.strictEqual(h.hostRecordingNoticeVisible, true);
+h.onRelayMessage(encodeMessage(MessageType.RecordingState, Uint8Array.of(2)));
+assert.strictEqual(h.hostRecordingNoticeVisible, true);
 
 // 6. Disconnect stops streaming and blocks subsequent input
 h.onRelayMessage(encodeMessage(MessageType.Disconnect));
+assert.strictEqual(h.hostRecordingNoticeVisible, false);
 assert.strictEqual(h.hostApproved, false);
 assert.strictEqual(h.hostActive, false);
 h.tickStreamFrame();

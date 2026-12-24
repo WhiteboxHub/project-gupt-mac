@@ -3,6 +3,7 @@ import {
   MessageType,
   decodeFrame,
   decodeMessages,
+  decodeRecordingState,
   encodeMessage,
   encodeConnectRequest,
   encodeConnectResponse,
@@ -47,6 +48,7 @@ const MAX_RELAY_BUFFER_BYTES = 128_000; // Drop frames when relay socket buffer 
 const MAX_PENDING_FRAMES = 1; // Only render latest frame to stay strictly realtime
 
 const statusMsg = document.getElementById("status");
+const hostRecordingNotice = document.getElementById("hostRecordingNotice");
 const streamStatus = document.getElementById("streamStatus");
 const canvas = document.getElementById("screen");
 const ctx = canvas.getContext("2d", { alpha: false });
@@ -1107,6 +1109,7 @@ function handleRelayClose(role, session, closedWs = null, closedGen = null) {
 
   isSessionConnected = false;
   relayAuthenticated = false;
+  if (role === "host") setHostRecordingNotice(false);
 
   const pcState = webrtcPc?.connectionState || "none";
   const webrtcConnected = !!(webrtcPc && pcState === "connected");
@@ -1328,6 +1331,7 @@ function resolveHostApproval(approved) {
       console.error("[WebRTC] Host init error:", err)
     );
   } else {
+    setHostRecordingNotice(false);
     hostApproved = false;
     approvedClientToken = "";
     pendingClientToken = "";
@@ -1378,7 +1382,12 @@ function injectHostKeyboardPayload(payload) {
   });
 }
 
+function setHostRecordingNotice(active) {
+  if (hostRecordingNotice) hostRecordingNotice.hidden = !active;
+}
+
 function handleHostPeerDisconnect() {
+  setHostRecordingNotice(false);
   hostApproved = false;
   hostApprovalPending = false;
   approvedClientToken = "";
@@ -1428,6 +1437,7 @@ function handleHostMessage(event) {
           continue;
         }
         // Previous controller disappeared without delivering Disconnect -> reset cleanly for new approval
+        setHostRecordingNotice(false);
         hostApproved = false;
         hostActive = false;
         approvedClientToken = "";
@@ -1459,6 +1469,9 @@ function handleHostMessage(event) {
       noteFrameAck(msg.payload);
     } else if (msg.type === MessageType.Heartbeat) {
       continue;
+    } else if (msg.type === MessageType.RecordingState) {
+      const isRecording = decodeRecordingState(msg.payload);
+      if (isRecording !== null) setHostRecordingNotice(isRecording);
     } else if (
       msg.type === MessageType.WebRtcOffer ||
       msg.type === MessageType.WebRtcAnswer ||
@@ -1741,6 +1754,7 @@ function disconnect(reason = "") {
   approvedClientToken = "";
   pendingClientToken = "";
   relayAuthenticated = false;
+  setHostRecordingNotice(false);
   if (hostApprovalModal) hostApprovalModal.hidden = true;
   clearTimeout(reconnectTimer);
   reconnectAttempts = 0;
